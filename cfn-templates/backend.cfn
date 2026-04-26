@@ -1,0 +1,401 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Simcoe Backend Stack
+
+Parameters:
+  ProjectId:
+    Type: String
+    Description: Project ID
+    Default: simcoe
+    MaxLength: 16
+    MinLength: 1
+    AllowedPattern: ^[a-z][a-z0-9_-]+$
+  VpcCidrBlockIpv4:
+    Type: String
+    Default: 10.0.0.0/16
+  AvailabilityZoneAIndex:
+    Type: Number
+    AllowedValues: [0, 1, 2]
+    Default: 1
+  AvailabilityZoneBIndex:
+    Type: Number
+    AllowedValues: [0, 1, 2]
+    Default: 2
+
+Resources:
+  #####################################################################
+  ## VPC Resources
+  #####################################################################
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidrBlockIpv4
+      InstanceTenancy: default
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})VPC'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})IGW'
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  RegionalNatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt RegionalNatGatewayEIP.AllocationId
+      AvailabilityMode: regional
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})Regional NAT Gateway'
+
+  RegionalNatGatewayEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})EIP for Regional NAT Gateway'
+
+  SSMParameterNetworkVpcId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectId}/network/vpc-id'
+      Value: !Ref VPC
+      Type: String
+
+  #####################################################################
+  ## Application Layer Resources
+  #####################################################################
+  ApplicationSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Select [100, !Cidr [!Ref VpcCidrBlockIpv4, 110, 8]]
+      AvailabilityZone: !Select
+        - !Ref AvailabilityZoneAIndex
+        - Fn::GetAZs: !Ref 'AWS::Region'
+      Tags:
+        - Key: Name
+          Value: !Sub (${ProjectId})Application Subnet(AZ-A)
+
+  ApplicationSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Select [101, !Cidr [!Ref VpcCidrBlockIpv4, 110, 8]]
+      AvailabilityZone: !Select
+        - !Ref AvailabilityZoneBIndex
+        - Fn::GetAZs: !Ref 'AWS::Region'
+      Tags:
+        - Key: Name
+          Value: !Sub (${ProjectId})Application Subnet(AZ-B)
+
+  ApplicationRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})RouteTable for Application Layer Resources'
+
+  NatGatewayAssociation:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref ApplicationRouteTable
+      NatGatewayId: !Ref RegionalNatGateway
+      DestinationCidrBlock: '0.0.0.0/0'
+
+  ApplicationSubnetRouteTabaleAssociationA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref ApplicationRouteTable
+      SubnetId: !Ref ApplicationSubnetA
+
+  ApplicationSubnetRouteTabaleAssociationB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref ApplicationRouteTable
+      SubnetId: !Ref ApplicationSubnetB
+
+  ApplicationSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectId}-application-sg'
+      GroupDescription: !Sub '(${ProjectId})Security Group for Application Layer Resource'
+      VpcId: !Ref VPC
+
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      ClusterName: !Sub '${ProjectId}-cluster'
+      CapacityProviders:
+        - FARGATE
+      ServiceConnectDefaults:
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+
+  ServiceConnectNamespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: !Ref ProjectId
+
+  ECSTaskExcutionPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectId}-ECSTaskExecutionPolicy'
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "ssm:GetParameters"
+              - "secretsmanager:GetSecretValue"
+              - "kms:Decrypt"
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/simcoe/*'
+              - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:*'
+              - !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectId}-TaskExecutionRole'
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ecs-tasks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+        - !GetAtt ECSTaskExcutionPolicy.PolicyArn
+
+  #####################################################################
+  ## DB Layer Resources
+  #####################################################################
+  AuroraSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Select [110, !Cidr [!Ref VpcCidrBlockIpv4, 120, 8]]
+      AvailabilityZone: !Select
+        - !Ref AvailabilityZoneAIndex
+        - Fn::GetAZs: !Ref 'AWS::Region'
+      Tags:
+        - Key: Name
+          Value: !Sub (${ProjectId})Aurora Subnet(AZ-A)
+
+  AuroraSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Select [111, !Cidr [!Ref VpcCidrBlockIpv4, 120, 8]]
+      AvailabilityZone: !Select
+        - !Ref AvailabilityZoneBIndex
+        - Fn::GetAZs: !Ref 'AWS::Region'
+      Tags:
+        - Key: Name
+          Value: !Sub (${ProjectId})Aurora Subnet(AZ-B)
+
+  AuoraSubnetRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})RouteTable for DB Layer Resources(AZ-A)'
+
+  AuoraSubnetRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})RouteTable for DB Layer Resources(AZ-B)'
+
+  AuroraSubnetRouteTabaleAssociationA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref AuoraSubnetRouteTableA
+      SubnetId: !Ref AuroraSubnetA
+
+  AuroraSubnetRouteTabaleAssociationB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref AuoraSubnetRouteTableB
+      SubnetId: !Ref AuroraSubnetB
+
+  AuroraSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectId}-AuroraSubnetGroup'
+      DBSubnetGroupDescription: !Sub '(${ProjectId})Subnet Group for Aurora PostgreSQL'
+      SubnetIds:
+        - !Ref AuroraSubnetA
+        - !Ref AuroraSubnetB
+
+  AuroraSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectId}-AuroraSecurityGroup'
+      GroupDescription: !Sub '(${ProjectId})Security Group for Aurora PostgreSQL'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ApplicationSecurityGroup
+      VpcId: !Ref VPC
+
+  AuroraParameterGroup:
+    Type: AWS::RDS::DBClusterParameterGroup
+    Properties:
+      DBClusterParameterGroupName: !Sub '${ProjectId}-AuroraParameterGroup'
+      Description: !Sub '(${ProjectId})Parameter Group for Aurora PostgreSQL Cluster'
+      Family: aurora-postgresql17
+      Parameters:
+        client_encoding: 'UTF8'
+
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      DBClusterIdentifier: !Sub '${ProjectId}-primary'
+      Engine: aurora-postgresql
+      EngineVersion: '17.7'
+      StorageEncrypted: true
+      DBClusterParameterGroupName: !Ref AuroraParameterGroup
+      DatabaseName: !Ref ProjectId
+      MasterUsername: postgres
+      ManageMasterUserPassword: false
+      MasterUserPassword: '{{resolve:ssm-secure:/simcoe/aurora/masteruser-password}}'
+      Port: 5432
+      NetworkType: IPV4
+      VpcSecurityGroupIds:
+        - !Ref AuroraSecurityGroup
+      ClusterScalabilityType: standard
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: 0
+        MaxCapacity: 1
+        SecondsUntilAutoPause: 300
+      DBSubnetGroupName: !Ref AuroraSubnetGroup
+      PreferredBackupWindow: "19:00-19:30"
+      PreferredMaintenanceWindow: "sat:20:00-sat:20:30"
+      BackupRetentionPeriod: 7
+      AutoMinorVersionUpgrade: false
+      CopyTagsToSnapshot: true
+      DatabaseInsightsMode: standard
+      PerformanceInsightsEnabled: true
+      PerformanceInsightsRetentionPeriod: 7
+
+  AuroraInstance1:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectId}-primary-instance-1'
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref AuroraCluster
+      DBInstanceClass: db.serverless
+      PubliclyAccessible: false
+      AutoMinorVersionUpgrade: false
+
+
+  #####################################################################
+  ## Ingress Layer Resources
+  #####################################################################
+  IngressSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Select [10, !Cidr [!Ref VpcCidrBlockIpv4, 20, 8]]
+      AvailabilityZone: !Select
+        - !Ref AvailabilityZoneAIndex
+        - Fn::GetAZs: !Ref 'AWS::Region'
+      Tags:
+        - Key: Name
+          Value: !Sub (${ProjectId})Ingress Subnet(AZ-A)
+
+  IngressSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Select [11, !Cidr [!Ref VpcCidrBlockIpv4, 20, 8]]
+      AvailabilityZone: !Select
+        - !Ref AvailabilityZoneBIndex
+        - Fn::GetAZs: !Ref 'AWS::Region'
+      Tags:
+        - Key: Name
+          Value: !Sub (${ProjectId})Ingress Subnet(AZ-B)
+
+  IngressRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})RouteTable for Ingress Layer Resources(AZ-A)'
+
+  IngressRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '(${ProjectId})RouteTable for Ingress Layer Resources(AZ-B)'
+
+  IngressSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref IngressRouteTableA
+      SubnetId: !Ref IngressSubnetA
+
+  IngressSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref IngressRouteTableB
+      SubnetId: !Ref IngressSubnetB
+
+  InternalALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${ProjectId}-InternalALBSecurityGroup
+      GroupDescription: !Sub (${ProjectId})Internal ALB Security Group
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: pl-58a04531
+
+  InternalALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${ProjectId}-alb
+      Type: application
+      Scheme: internal
+      IpAddressType: ipv4
+      LoadBalancerAttributes:
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: 'true'
+      SecurityGroups:
+        - !Ref InternalALBSecurityGroup
+        - !Ref ApplicationSecurityGroup
+      Subnets:
+        - !Ref IngressSubnetA
+        - !Ref IngressSubnetB
